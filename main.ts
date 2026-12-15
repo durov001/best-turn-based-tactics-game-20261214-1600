@@ -1,4 +1,4 @@
-// BELLBLOOM hand-in script — every step changes where the bells will strike.
+// TILTBLOOM hand-in script — the hanging garden tips toward the heavier side.
 //
 // The grader runs this file and reads the output directory: it must hold
 // the playable game (game/), the four renders (screenshots/) and
@@ -21,10 +21,10 @@ const out = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 function step(label, fn) {
   try {
     fn();
-    console.log('bellbloom: ' + label + ' ok');
+    console.log('tiltbloom: ' + label + ' ok');
     return true;
   } catch (err) {
-    console.log('bellbloom: ' + label + ' failed (continuing): ' + (err && err.message));
+    console.log('tiltbloom: ' + label + ' failed (continuing): ' + (err && err.message));
     return false;
   }
 }
@@ -52,15 +52,15 @@ try {
     game_path_max_bytes: 1000,
   });
   writeFileSync(join(out, 'dossier.json'), dossier);
-  console.log('bellbloom: dossier.json is ' + dossier.length + ' bytes');
+  console.log('tiltbloom: dossier.json is ' + dossier.length + ' bytes');
 } catch (err) {
-  console.log('bellbloom: dossier failed (continuing): ' + (err && err.message));
+  console.log('tiltbloom: dossier failed (continuing): ' + (err && err.message));
   try {
-    writeFileSync(join(out, 'dossier.json'), JSON.stringify({ game: 'BELLBLOOM' }));
+    writeFileSync(join(out, 'dossier.json'), JSON.stringify({ game: "TILTBLOOM" }));
   } catch (err2) {
-    console.log('bellbloom: fallback dossier failed: ' + (err2 && err2.message));
+    console.log('tiltbloom: fallback dossier failed: ' + (err2 && err2.message));
   }
 }
 
-console.log('bellbloom: handed in to ' + out);
+console.log('tiltbloom: handed in to ' + out);
 process.exit(0);
