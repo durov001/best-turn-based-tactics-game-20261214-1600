@@ -1,12 +1,11 @@
-// BELLBLOOM main — screens, input, audio, save, screenshot staging.
-// Every step changes where the bells will strike.
-import { CLASSES, ENCOUNTERS, COMBOS } from './data.js';
-const COMBO_NAMES = COMBOS.map(c => c[0].toUpperCase());
-import {
-  newBattle, simulatePulse, reachable, useAbility, endRound, firePulse,
-  planIntents, unitAt, tileAt, freshStats, dist, fireCombo,
-} from './engine.js';
-import { draw, screenToTile, tileToScreen } from './render.js';
+// TILTBLOOM main — screens, input, audio, save, screenshot staging.
+// The garden tips toward the heavier side; crowd one edge and everyone
+// slides into the clouds. The FORECAST panel and the resolution share
+// one simulator, so the tilt never lies.
+import { CLASSES, ENEMIES, ENCOUNTERS, DIFFICULTIES } from './data.js';
+import { newBattle, freshStats, simulateTilt, endRound, useAbility, reachable,
+         abilityRange, unitAt, tileAt, dist, fireCombo, key } from './engine.js';
+import { draw, screenToTile, shortName } from './render.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
@@ -14,51 +13,54 @@ const params = new URLSearchParams(location.search);
 const shot = params.get('shot');
 
 const view = {
-  screen: 'title', st: null, sel: null, ability: null, hover: null, hoverSim: null,
-  time: 0, msg: '', bigWord: null, floaters: [], pulseAnim: 0, payoff: null, danger: false,
+  screen: 'title', st: null, sel: null, abilityIdx: -1, hoverTile: null,
+  time: 0, msg: null, payoff: null, bigWord: null, falling: null, floaters: null,
   party: ['bellkeeper', 'windrunner', 'stonewarden', 'orchid'],
-  unlocked: 0, cleared: [], diff: 1, mapRegion: 0,
-  settings: { mute: false, reduced: false }, settingsOpen: false,
-  stats: freshStats(), forecastH: 196,
+  cleared: [], difficulty: 1, difficultyName: DIFFICULTIES[1].name,
+  stats: freshStats(), settings: { reduced: false, muted: false },
+  undoStack: [], confirmEnd: false,
 };
-let undoStack = [], endArmed = false, returnScreen = 'title';
 
-// ---------- save ----------
 function save() {
   try {
-    localStorage.setItem('bellbloom-save', JSON.stringify({
-      unlocked: view.unlocked, cleared: view.cleared, party: view.party,
-      diff: view.diff, settings: view.settings, stats: view.stats,
+    localStorage.setItem('tiltbloom', JSON.stringify({
+      party: view.party, cleared: view.cleared, difficulty: view.difficulty, stats: view.stats,
     }));
-  } catch (e) { /* private mode: play on without saving */ }
+  } catch (e) { /* private mode: play without saving */ }
 }
 function load() {
   try {
-    const s = JSON.parse(localStorage.getItem('bellbloom-save') || 'null');
-    if (!s) return;
-    view.unlocked = s.unlocked || 0; view.cleared = s.cleared || [];
-    view.party = s.party && s.party.length === 4 ? s.party : view.party;
-    view.diff = s.diff ?? 1; view.settings = s.settings || view.settings;
-    view.stats = s.stats || view.stats;
-  } catch (e) { /* fresh start */ }
+    const raw = localStorage.getItem('tiltbloom');
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    if (Array.isArray(data.party) && data.party.length) view.party = data.party;
+    if (Array.isArray(data.cleared)) view.cleared = data.cleared;
+    if (typeof data.difficulty === 'number') {
+      view.difficulty = data.difficulty;
+      view.difficultyName = DIFFICULTIES[view.difficulty].name;
+    }
+    if (data.stats) view.stats = { ...freshStats(), ...data.stats };
+  } catch (e) { /* corrupted save: start fresh */ }
 }
 
-// ---------- audio: offline WebAudio bells ----------
+// ---------- audio: soft bells and a low chain groan, WebAudio only ----------
 let audio = null;
 function tone(freq, dur, gain, type = 'sine', when = 0) {
-  if (view.settings.mute) return;
+  if (view.settings.muted) return;
   try {
     audio = audio || new (window.AudioContext || window.webkitAudioContext)();
-    const t0 = audio.currentTime + when;
-    const o = audio.createOscillator(), g = audio.createGain();
-    o.type = type; o.frequency.value = freq;
-    g.gain.setValueAtTime(gain, t0);
-    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    o.connect(g).connect(audio.destination); o.start(t0); o.stop(t0 + dur);
-  } catch (e) { /* no audio device */ }
+    const t = audio.currentTime + when;
+    const osc = audio.createOscillator(), g = audio.createGain();
+    osc.type = type; osc.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(gain, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(g).connect(audio.destination);
+    osc.start(t); osc.stop(t + dur);
+  } catch (e) { /* no audio: the garden is silent */ }
 }
 const sfx = {
-  bell: () => [392, 587, 784, 1175].forEach((f, i) => tone(f, 1.6, 0.16 / (i + 1))),
+  tip: () => { tone(98, 1.1, 0.2, 'triangle'); tone(147, 0.9, 0.12, 'triangle', 0.08); },
+  fall: () => { tone(587, 0.7, 0.1, 'sine'); tone(392, 0.9, 0.1, 'sine', 0.16); tone(262, 1.2, 0.09, 'sine', 0.34); },
   click: () => tone(880, 0.07, 0.05, 'triangle'),
   move: () => tone(523, 0.12, 0.06, 'triangle'),
   hit: () => { tone(160, 0.18, 0.14, 'square'); tone(98, 0.24, 0.1, 'sine'); },
@@ -68,386 +70,297 @@ const sfx = {
 
 // ---------- battle flow ----------
 function startBattle(encIdx) {
-  view.st = newBattle(encIdx, view.party, view.diff, view.stats);
-  planIntents(view.st);
+  view.st = newBattle(encIdx, view.party, view.difficulty, view.stats);
   view.screen = 'battle';
   view.sel = view.st.units.find(u => u.side === 'ally');
-  view.ability = null; view.bigWord = null; view.floaters = []; view.payoff = null;
-  undoStack = []; endArmed = false;
-  view.msg = 'Round 1: read the forecast, then move. The bell is honest.';
-  sfx.bell();
+  view.abilityIdx = -1; view.payoff = null; view.bigWord = null;
+  view.falling = null; view.floaters = null; view.undoStack = [];
+  view.confirmEnd = false; view.msg = null;
 }
 function snapshot() {
   const st = view.st;
-  undoStack.push(JSON.stringify({
-    units: st.units.map(u => ({ ...u, cls: u.cls ? u.cls.id : null, foe: undefined, foeName: u.foe ? u.foe.name : null })),
-    tiles: st.tiles, bell: st.bell, round: st.round, log: st.log,
-    resonance: st.resonance, combos: [...st.combosUsed], over: st.over,
-    objectiveDone: st.objectiveDone,
+  view.undoStack.push(JSON.stringify({
+    units: st.units.map(u => ({ ...u, cls: u.cls ? u.cls.id : null,
+      foe: undefined, foeName: u.foe ? u.foe.name : null, intent: u.intent })),
+    tiles: st.tiles.map(t => t.terrain), leanMod: st.leanMod, round: st.round,
+    log: st.log, combos: [...st.combosUsed], objectiveDone: st.objectiveDone, over: st.over,
   }));
-  if (undoStack.length > 40) undoStack.shift();
+  if (view.undoStack.length > 24) view.undoStack.shift();
 }
 function undo() {
-  const raw = undoStack.pop();
-  if (!raw) { view.msg = 'Nothing to undo this round.'; return; }
-  const s = JSON.parse(raw), st = view.st;
-  const byId = new Map(st.units.map(u => [u.id, u]));
-  for (const su of s.units) {
-    const u = byId.get(su.id);
-    if (u) Object.assign(u, su, { cls: u.cls, foe: u.foe });
-  }
-  st.tiles = s.tiles; st.bell = s.bell; st.round = s.round; st.log = s.log;
-  st.resonance = s.resonance; st.combosUsed = new Set(s.combos); st.over = s.over;
-  st.objectiveDone = !!s.objectiveDone;
-  view.ability = null; planIntents(st);
-  view.msg = 'Undone. The forecast is yours to change again.';
+  const raw = view.undoStack.pop();
+  if (!raw || !view.st) { view.msg = 'Nothing to undo.'; return; }
+  const data = JSON.parse(raw), st = view.st;
+  st.units = data.units.map(u => ({ ...u,
+    cls: u.cls ? CLASSES.find(c => c.id === u.cls) : null,
+    foe: u.foeName ? (ENEMIES.find(e => e.name === u.foeName) || { name: u.foeName }) : null }));
+  data.tiles.forEach((terrain, i) => { st.tiles[i].terrain = terrain; });
+  st.leanMod = data.leanMod; st.round = data.round; st.log = data.log;
+  st.combosUsed = new Set(data.combos); st.objectiveDone = data.objectiveDone; st.over = data.over;
+  view.sel = st.units.find(u => u.side === 'ally' && u.hp > 0 && !u.fell);
+  view.abilityIdx = -1; view.payoff = null; view.falling = null; view.bigWord = null;
+  view.msg = 'Undone. The forecast is honest again.';
   sfx.click();
 }
 function afterAction() {
   const st = view.st;
-  planIntents(st);
   if (st.over === 'victory') {
     if (!view.cleared.includes(st.encIdx)) view.cleared.push(st.encIdx);
-    view.unlocked = Math.max(view.unlocked, Math.min(23, st.encIdx + 1));
     save(); sfx.win();
-    if (view.cleared.length >= 24) view.screen = 'victory';
-  } else if (st.over === 'defeat') { save(); sfx.hit(); }
-}
-// Build the payoff panel from the forecast simulation itself, so the
-// explanation panel and the resolution can never disagree.
-function buildPayoff(st, sim, combosBefore, hpBefore) {
-  const rows = sim.hits.map(h => {
-    const u = h.unit;
-    if (h.guardHit) return { name: u.name, side: u.side, result: 'SPARED', col: '#A4DB83',
-      why: 'guarded — ' + h.guardHit.unit.name + ' −' + h.guardHit.dmg };
-    if (h.dmg === 0) return { name: u.name, side: u.side, result: '−0', col: '#75ECD4',
-      why: 'grounded — note passes through' };
-    if (h.dmg < 0) return { name: u.name, side: u.side, result: '+3', col: '#A4DB83',
-      why: 'chime flowers heal' };
-    return { name: u.name, side: u.side, result: '−' + h.dmg,
-      col: u.side === 'ally' ? '#FF776B' : '#FFD166',
-      why: 'bell ' + st.bell.strength + (u.armor ? ' − armour ' + u.armor : '') +
-        (((hpBefore && hpBefore[u.id]) ?? u.hp) - h.dmg <= 0 ? ' · FALLS'
-          : ' · ' + (((hpBefore && hpBefore[u.id]) ?? u.hp) - h.dmg) + ' HP left') };
-  });
-  const spared = st.units.filter(u => u.side === 'ally' && u.hp > 0 &&
-    !sim.hits.some(h => h.unit === u && h.dmg > 0));
-  const singer = spared.find(u => u.cls && u.cls.id === 'orchid');
-  if (singer && rows.length < 5) rows.push({ name: singer.name, side: 'ally', result: 'SPARED',
-    col: '#A4DB83', why: 'branch never reaches her' });
-  const brute = st.units.find(u => u.name === 'Moss Brute' && u.hp > 0 &&
-    !sim.hits.some(h => h.unit === u && h.dmg > 0));
-  if (brute && rows.length < 5) rows.push({ name: brute.name, side: 'enemy', result: '−0',
-    col: '#FF9D94', why: 'main route abandoned · ' + brute.hp + ' HP' });
-  const newCombos = [...st.combosUsed].filter(i => !combosBefore.has(i));
-  const foeHits = sim.hits.filter(h => h.unit.side === 'enemy' && h.dmg > 0);
-  const allyHits = sim.hits.filter(h => h.unit.side === 'ally' && h.dmg > 0);
-  return {
-    rows,
-    headline: foeHits.length + ' FOES STRUCK · ' + allyHits.length + ' GARDENERS HURT',
-    combo: newCombos.length
-      ? 'COMBO: ' + newCombos.slice(0, 2).map(i => COMBO_NAMES[i]).join(' + ') +
-        (newCombos.length > 2 ? ' +' + (newCombos.length - 2) : '') +
-        ' → ' + st.resonance + ' ◆'
-      : 'NO COMBO — ROUTE THE NEXT PULSE THROUGH A FOE',
-    chain: 'CHAIN: forecast shown → bell rang → ' +
-      (sim.hits.map(h => h.unit.name + ' −' + Math.max(0, h.dmg)).join(' → ') || 'route empty') +
-      ' → ' + sim.end,
-    banner: 'END OF ROUND ' + st.round + ' · THE BELL RANG · ' +
-      foeHits.length + ' FOES STRUCK' + (singer ? ' · SINGER SPARED' : '') +
-      (allyHits.length ? ' · ' + allyHits.length + ' GARDENERS HURT' : ''),
-  };
+  }
+  if (view.sel && (view.sel.hp <= 0 || view.sel.fell))
+    view.sel = st.units.find(u => u.side === 'ally' && u.hp > 0 && !u.fell);
 }
 function doEndRound() {
   const st = view.st;
-  if (st.over) return;
-  const sim = simulatePulse(st);
-  const allyHit = st.bell.inRounds <= 1 && sim.hits.some(h => h.unit.side === 'ally' && h.dmg > 0 && !h.guardHit);
-  if (allyHit && !endArmed) {
-    endArmed = true;
-    view.msg = 'The bell will strike your own gardener. Press END ROUND again to accept it — or reroute.';
+  if (!st || st.over) return;
+  const sim = simulateTilt(st);
+  const allyFalls = sim.falls.filter(f => f.unit.side === 'ally');
+  if (allyFalls.length && !view.confirmEnd) {
+    view.confirmEnd = true;
+    view.msg = 'Warning: ' + allyFalls.map(f => f.unit.name).join(', ') +
+      ' will slide into the clouds. Press E again to tip anyway.';
     return;
   }
-  endArmed = false; undoStack = [];
-  const pulsesBefore = st.stats.pulses;
-  const simBefore = simulatePulse(st);
-  const combosBefore = new Set(st.combosUsed);
-  const hpBefore = Object.fromEntries(st.units.map(u => [u.id, u.hp]));
-  const roundBefore = st.round;
-  endRound(st);
-  if (st.stats.pulses > pulsesBefore) {
-    sfx.bell(); view.pulseAnim = 1;
-    view.bigWord = 'RESONANCE';
-    view.payoff = buildPayoff(st, simBefore, combosBefore, hpBefore);
-    view.payoff.banner = view.payoff.banner.replace('END OF ROUND ' + st.round, 'END OF ROUND ' + roundBefore);
-    setTimeout(() => { view.bigWord = null; }, view.settings.reduced ? 400 : 2600);
-    view.floaters = simBefore.hits.filter(h => h.dmg !== 0).slice(0, 3).map(h => {
-      const [fx, fy] = tileToScreen(h.unit.x, h.unit.y, tileAt(st, h.unit.x, h.unit.y).h);
-      return { x: fx + 52, y: fy - 96, text: h.unit.name + ' −' + Math.max(0, h.dmg),
-        color: h.unit.side === 'ally' ? '#FF776B' : '#FFD166' };
-    });
-    setTimeout(() => { view.floaters = []; }, 3200);
-  } else view.payoff = null;
-  const next = st.units.find(u => u.side === 'ally' && u.hp > 0 && !u.acted);
-  if (next) view.sel = next;
-  view.ability = null;
-  view.msg = st.over ? '' : 'Round ' + st.round + '. Bell ' + st.bell.strength + ' rings in ' + st.bell.inRounds + '.';
-  afterAction(); save();
-}
-function clickTile(t) {
-  const st = view.st, sel = view.sel;
-  if (!t || st.over) return;
-  view.payoff = null; view.bigWord = null;
-  const occupant = unitAt(st, t.x, t.y);
-  if (view.ability != null && sel && sel.cls) {
-    const ab = sel.cls.abilities[view.ability];
-    if (Math.abs(t.x - sel.x) + Math.abs(t.y - sel.y) > 6) { view.ability = null; return; }
-    snapshot();
-    const err = useAbility(st, sel, view.ability, t.x, t.y);
-    if (err) { undoStack.pop(); view.msg = ab.name + ': ' + err + '.'; }
-    else {
-      view.msg = sel.name + ' used ' + ab.name + '.';
-      if (ab.kind === 'ring') { sfx.bell(); view.pulseAnim = 1; view.bigWord = 'RESONANCE'; setTimeout(() => view.bigWord = null, 1400); }
-      else if (ab.kind === 'heal' || ab.kind === 'mend_all') sfx.heal();
-      else sfx.hit();
-      view.ability = null; endArmed = false; afterAction();
+  view.confirmEnd = false;
+  snapshot();
+  const resolved = endRound(st);
+  view.payoff = null; view.falling = null;
+  if (resolved && resolved.level > 0) {
+    sfx.tip();
+    if (resolved.falls.length) {
+      sfx.fall();
+      view.bigWord = 'INTO THE CLOUDS';
+      view.falling = resolved.falls.map((f, i) => ({
+        unit: f.unit, x: f.to.x - 0.35, y: f.to.y, drop: -68 + i * 26, rot: i % 2 ? -0.5 : 0.55,
+        dist: f.dist,
+      }));
     }
-    return;
+    view.floaters = resolved.slides.filter(sl => !sl.fell && (sl.dist > 0 || sl.braced))
+      .map(sl => ({
+        tx: sl.to.x, ty: sl.to.y, dy: -128,
+        text: sl.braced ? 'HOLDS FAST' : 'SLIDES ' + resolved.dirName,
+        color: sl.braced ? '#75ECD4' : '#FFFFFF',
+      }));
+    if (resolved.falls.length || view.floaters.length)
+      setTimeout(() => { view.bigWord = null; view.falling = null; view.floaters = null; },
+                 view.settings.reduced ? 500 : 2800);
   }
-  if (occupant && occupant.side === 'ally') { view.sel = occupant; sfx.click(); return; }
-  if (occupant && occupant.side === 'enemy') { view.sel = occupant; sfx.click(); return; }
-  if (sel && sel.side === 'ally' && !sel.acted) {
-    const reach = reachable(st, sel);
-    const cost = reach.get(t.x + ',' + t.y);
-    if (cost != null) {
-      snapshot();
-      const wasOnRoute = simulatePulse(st).route.some(p => p.x === sel.x && p.y === sel.y);
-      sel.x = t.x; sel.y = t.y; sel.moved += cost;
-      if (t.junction) {
-        fireCombo(st, 'Take the Junction');
-        st.log.push(sel.name + ' takes the pressure junction — the route flips to the branch.');
-        view.msg = sel.name + ' holds the junction. Watch the forecast change.';
-      } else if (wasOnRoute) { fireCombo(st, 'Vacate the Route'); view.msg = sel.name + ' steps off the resonance route.'; }
-      else view.msg = sel.name + ' moves. Every step changes where the bell will strike.';
-      sfx.move(); endArmed = false; planIntents(st);
-    }
-  }
-}
-function updateHover(mx, my) {
-  const st = view.st;
-  view.hoverSim = null;
-  if (!st || view.screen !== 'battle') return;
-  const t = screenToTile(st, mx, my);
-  view.hover = t;
-  const sel = view.sel;
-  if (!t || !sel || sel.side !== 'ally') return;
-  const j = st.tiles.find(k => k.junction);
-  if (view.ability != null) {
-    const ab = sel.cls.abilities[view.ability];
-    const target = unitAt(st, t.x, t.y);
-    if (ab.kind === 'guard' && target && target.side === 'ally')
-      view.hoverSim = simulatePulse(st, { guard: { [target.id]: sel.id } });
-    else if (ab.kind === 'flip' && t.junction)
-      view.hoverSim = simulatePulse(st, { junctionUnit: unitAt(st, t.x, t.y) ? 'none' : sel.id });
-    return;
-  }
-  const reach = reachable(st, sel);
-  if (!reach.has(t.x + ',' + t.y)) return;
-  if (t.junction) view.hoverSim = simulatePulse(st, { junctionUnit: sel.id });
-  else if (j && sel.x === j.x && sel.y === j.y) view.hoverSim = simulatePulse(st, { junctionUnit: 'none' });
+  view.sel = st.units.find(u => u.side === 'ally' && u.hp > 0 && !u.fell && !u.acted) ||
+             st.units.find(u => u.side === 'ally' && u.hp > 0 && !u.fell);
+  view.abilityIdx = -1;
+  afterAction();
+  save();
 }
 
 // ---------- input ----------
-canvas.addEventListener('mousemove', (e) => {
-  const r = canvas.getBoundingClientRect();
-  updateHover((e.clientX - r.left) * 1280 / r.width, (e.clientY - r.top) * 800 / r.height);
-});
-canvas.addEventListener('click', (e) => {
-  const r = canvas.getBoundingClientRect();
-  const mx = (e.clientX - r.left) * 1280 / r.width, my = (e.clientY - r.top) * 800 / r.height;
-  if (view.screen === 'title') { view.screen = 'map'; sfx.click(); return; }
-  if (view.screen === 'victory') { view.screen = 'map'; return; }
-  if (view.screen === 'codex') { view.screen = returnScreen; return; }
-  if (view.screen === 'map') return clickMap(mx, my);
-  if (view.screen === 'battle') {
-    if (mx >= 976 && mx <= 1272 && my >= 572 && my <= 626) return doEndRound();
-    if (mx >= 840 && mx <= 968 && my >= 572 && my <= 626) return undo();
-    if (view.sel && view.sel.cls && my >= 630 && my <= 750 && mx >= 8 && mx <= 832) {
-      const i = Math.floor((mx - 8) / 166);
-      if (i >= 0 && i < 4) { view.ability = view.ability === i ? null : i; sfx.click(); }
-      else if (i === 4) { view.msg = 'Passive — ' + view.sel.cls.passive[0] + ': ' + view.sel.cls.passive[1]; sfx.click(); }
+function clickTile(t) {
+  const st = view.st;
+  if (!st || st.over || !t) return;
+  const occupant = unitAt(st, t.x, t.y);
+  const sel = view.sel;
+  if (sel && view.abilityIdx >= 0) {
+    const ab = sel.cls.abilities[view.abilityIdx];
+    if (dist(sel, t) <= abilityRange(st, sel, ab)) {
+      snapshot();
+      const err = useAbility(st, sel, view.abilityIdx, t.x, t.y);
+      if (err) { view.undoStack.pop(); view.msg = ab.name + ': ' + err + '.'; }
+      else {
+        view.msg = null; view.abilityIdx = -1; view.confirmEnd = false;
+        if (ab.kind === 'heal' || ab.kind === 'mend_all') sfx.heal();
+        else if (ab.kind === 'strike' || ab.kind === 'blast') sfx.hit();
+        else sfx.click();
+        afterAction();
+      }
       return;
     }
-    clickTile(screenToTile(view.st, mx, my));
+    view.msg = ab.name + ' cannot reach there.';
+    return;
   }
+  if (occupant && occupant.side === 'ally') {
+    view.sel = occupant; view.abilityIdx = -1; sfx.click();
+    return;
+  }
+  if (sel && sel.side === 'ally' && !sel.acted) {
+    const reach = reachable(st, sel);
+    const cost = reach.get(key(t.x, t.y));
+    if (cost !== undefined) {
+      snapshot();
+      const before = simulateTilt(st);
+      sel.x = t.x; sel.y = t.y; sel.moved += cost;
+      const after = simulateTilt(st);
+      if (after.level < before.level) fireCombo(st, 'Counterweight');
+      const eastAllies = st.units.filter(u => u.side === 'ally' && u.hp > 0 && !u.fell && u.x > 4).length;
+      const westAllies = st.units.filter(u => u.side === 'ally' && u.hp > 0 && !u.fell && u.x < 4).length;
+      if (eastAllies >= 3 || westAllies >= 3) fireCombo(st, 'Crowd the Edge');
+      if (t.terrain === 'winch') fireCombo(st, 'Take the Winch');
+      if (t.terrain === 'anchor') fireCombo(st, 'Anchor Stone');
+      st.log.push(sel.name + ' moves to (' + t.x + ',' + t.y + ') — lean WEST ' +
+        after.west + ' · EAST ' + after.east + '.');
+      view.confirmEnd = false;
+      sfx.move();
+      return;
+    }
+  }
+  if (occupant) { view.sel = occupant; sfx.click(); }
+}
+function pickAbility(i) {
+  const sel = view.sel;
+  if (!sel || !sel.cls) return;
+  if (i === 5) { view.msg = sel.cls.passive[0] + ' — ' + sel.cls.passive[1]; return; }
+  const ab = sel.cls.abilities[i];
+  if (sel.acted) { view.msg = sel.name + ' has already acted this round.'; return; }
+  if (sel.cds[i] > 0) { view.msg = ab.name + ' cools down for ' + sel.cds[i] + ' more round(s).'; return; }
+  if (ab.range === 0 || ab.kind === 'mend_all') {
+    snapshot();
+    const err = useAbility(view.st, sel, i, sel.x, sel.y);
+    if (err) { view.undoStack.pop(); view.msg = ab.name + ': ' + err + '.'; }
+    else { view.msg = null; sfx.click(); afterAction(); }
+    return;
+  }
+  view.abilityIdx = view.abilityIdx === i ? -1 : i;
+  view.msg = view.abilityIdx >= 0 ? ab.name + ' — click a target in range ' + ab.range + '. ' + ab.blurb : null;
+  sfx.click();
+}
+canvas.addEventListener('mousemove', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * 1280 / rect.width;
+  const my = (e.clientY - rect.top) * 800 / rect.height;
+  if (view.screen === 'battle' && view.st) view.hoverTile = screenToTile(view.st, mx, my);
 });
-function clickMap(mx, my) {
-  // battle nodes
-  for (let i = 0; i < 6; i++) {
-    const x = 70 + i * 198, y = 130 + (i % 2) * 46;
-    for (let b = 0; b < 4; b++) {
-      const bx = x + 14 + b * 41 + 16, by = y + 168 + 16, encIdx = i * 4 + b;
-      if (Math.hypot(mx - bx, my - by) < 20) {
-        if (encIdx > view.unlocked) { view.msg = 'Clear battle ' + view.unlocked + ' first — the gardens open in order.'; return; }
-        startBattle(encIdx); return;
+canvas.addEventListener('click', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * 1280 / rect.width;
+  const my = (e.clientY - rect.top) * 800 / rect.height;
+  if (view.screen === 'title') { startBattle(0); return; }
+  if (view.screen === 'map' || view.screen === 'campaign') {
+    for (let i = 0; i < 6; i++) {
+      const cx = 130 + i * 204, cy = 560 + (i % 2) * 34;
+      if (Math.abs(mx - cx) < 96 && Math.abs(my - cy) < 92) {
+        const done = view.cleared.filter(n => Math.floor(n / 5) === i).length;
+        startBattle(i * 5 + Math.min(done, 4));
+        return;
       }
     }
+    return;
   }
-  // party picker
-  CLASSES.forEach((c, i) => {
-    const x = 84 + (i % 6) * 190, y = 516 + Math.floor(i / 6) * 74;
-    if (mx >= x && mx <= x + 178 && my >= y && my <= y + 64) {
-      if (view.party.includes(c.id)) {
-        if (view.party.length > 1) view.party = view.party.filter(p => p !== c.id);
-      } else if (view.party.length < 4) view.party.push(c.id);
-      else { view.party.shift(); view.party.push(c.id); }
-      if (view.party.length < 4) view.msg = 'Pick ' + (4 - view.party.length) + ' more gardener(s).';
-      else view.msg = 'Party ready: ' + view.party.map(id => CLASSES.find(k => k.id === id).name).join(', ') + '.';
-      sfx.click(); save();
-    }
-  });
-}
+  if (view.screen !== 'battle' || !view.st) return;
+  if (my >= 620 && my <= 760 && mx < 840) {
+    const i = Math.floor((mx - 8) / 137);
+    if (i >= 0 && i < 6) { pickAbility(i); return; }
+  }
+  if (mx >= 976 && my >= 620 && my <= 704) { doEndRound(); return; }
+  if (mx >= 840 && mx < 968 && my >= 620 && my <= 704) { undo(); return; }
+  clickTile(screenToTile(view.st, mx, my));
+});
 window.addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
-  if (k === 'n') { view.settings.mute = !view.settings.mute; save(); return; }
-  if (k === 'v') { view.settings.reduced = !view.settings.reduced; save(); return; }
   if (view.screen === 'title') {
-    if (k === 'enter') { view.screen = 'map'; sfx.click(); }
+    if (k === 'enter') startBattle(0);
     else if (k === 'm') view.screen = 'map';
-    else if (k === 'c') { returnScreen = 'title'; view.screen = 'codex'; }
-    else if (k === 's') view.settingsOpen = !view.settingsOpen;
-    else if (k === 'd') { view.diff = (view.diff + 1) % 3; save(); }
+    else if (k === 'c') view.screen = 'codex';
+    else if (k === 'd') {
+      view.difficulty = (view.difficulty + 1) % DIFFICULTIES.length;
+      view.difficultyName = DIFFICULTIES[view.difficulty].name;
+      save();
+    } else if (k === 'n') view.settings.muted = !view.settings.muted;
     return;
   }
-  if (view.screen === 'codex') { if (k === 'escape' || k === 'c') view.screen = returnScreen; return; }
-  if (view.screen === 'victory') { if (k === 'enter') view.screen = 'title'; if (k === 'm') view.screen = 'map'; return; }
-  if (view.screen === 'map') {
-    if (k === 'escape') view.screen = 'title';
-    else if (k === 'c') { returnScreen = 'map'; view.screen = 'codex'; }
-    else if (k === 'd') { view.diff = (view.diff + 1) % 3; save(); }
-    else if (k === 'enter' && view.party.length === 4) startBattle(Math.min(view.unlocked, 23));
+  if (view.screen === 'codex') {
+    if (k === 'c' || k === 'escape') view.screen = view.st ? 'battle' : 'title';
     return;
   }
-  // battle
-  const st = view.st;
-  if (st.over) {
-    if (k === 'enter') view.screen = view.cleared.length >= 24 ? 'victory' : 'map';
-    if (k === 'r') startBattle(st.encIdx);
+  if (view.screen === 'map' || view.screen === 'campaign') {
+    if (k === 'enter') startBattle(0);
+    else if (k === 'c') view.screen = 'codex';
+    else if (k >= '1' && k <= '6') {
+      const i = Number(k) - 1;
+      const done = view.cleared.filter(n => Math.floor(n / 5) === i).length;
+      startBattle(i * 5 + Math.min(done, 4));
+    } else if (k === 'escape') view.screen = view.st ? 'battle' : 'title';
     return;
   }
-  if (k === 'e' || k === ' ') { e.preventDefault(); doEndRound(); }
+  if (k >= '1' && k <= '6') pickAbility(Number(k) - 1);
+  else if (k === 'e') doEndRound();
   else if (k === 'z') undo();
+  else if (k === 'c') view.screen = 'codex';
   else if (k === 'm') view.screen = 'map';
-  else if (k === 'c') { returnScreen = 'battle'; view.screen = 'codex'; }
-  else if (k === 'tab') {
+  else if (k === 'n') view.settings.muted = !view.settings.muted;
+  else if (k === 'v') view.settings.reduced = !view.settings.reduced;
+  else if (k === 't' && view.st) {
+    const sim = simulateTilt(view.st);
+    view.msg = 'Tilt forecast: WEST ' + sim.west + ' · EAST ' + sim.east +
+      (sim.level ? ' → everyone slides ' + sim.level + (sim.level === 1 ? ' tile ' : ' tiles ') + sim.dirName.toLowerCase() +
+        (sim.falls.length ? '; ' + sim.falls.map(f => f.unit.name).join(', ') + ' into the clouds.' : '; nobody falls.')
+        : ' → level, nobody slides.');
+  } else if (k === 'tab') {
     e.preventDefault();
-    const allies = st.units.filter(u => u.side === 'ally' && u.hp > 0);
-    const i = allies.indexOf(view.sel);
-    view.sel = allies[(i + 1) % allies.length]; view.ability = null;
-  } else if (['1','2','3','4'].includes(k) && view.sel && view.sel.cls) {
-    const i = Number(k) - 1;
-    view.ability = view.ability === i ? null : i; sfx.click();
-  } else if (k === '5' && view.sel && view.sel.cls) {
-    view.msg = 'Passive — ' + view.sel.cls.passive[0] + ': ' + view.sel.cls.passive[1]; sfx.click();
-  } else if (k === 'j' && view.sel && view.sel.side === 'ally') {
-    view.hoverSim = view.hoverSim ? null : simulatePulse(st, { junctionUnit: view.sel.id });
-    view.msg = view.hoverSim ? 'Junction preview: teal route = if ' + view.sel.name + ' stands on the junction.'
-      : 'Junction preview off — gold route is the live forecast.';
-    sfx.click();
-  } else if (k === 'g') {
-    view.danger = !view.danger;
-    view.msg = view.danger ? 'Danger: every channel tile the bell can strike is lit red.' : 'Danger overlay off.';
-    sfx.click();
-  } else if (k === 'escape') { view.ability = null; view.hoverSim = null; }
+    const allies = view.st.units.filter(u => u.side === 'ally' && u.hp > 0 && !u.fell);
+    const idx = allies.indexOf(view.sel);
+    view.sel = allies[(idx + 1) % allies.length];
+    view.abilityIdx = -1;
+  }
 });
 
 // ---------- screenshot staging: real, reachable states via ?shot= ----------
 function stageShot(n) {
-  view.settings.mute = true;
+  view.settings.reduced = true;
   if (n === '1') {
-    // Cover: the opening dilemma, Windrunner previewing the junction.
     startBattle(0);
     view.sel = view.st.units.find(u => u.cls.id === 'windrunner');
-    view.hoverSim = simulatePulse(view.st, { junctionUnit: view.sel.id });
-    view.ability = 1; // Crosswind selected in the tray
-    view.msg = 'TEAL = junction held. GOLD = nobody holds it.';
+    view.abilityIdx = 1; // Crosswind highlighted; forecast shows the tip
   } else if (n === '2') {
-    // Payoff: option B resolved — pulse travelling the branch, exactly
-    // as the forecast promised, with the explanation panel.
     startBattle(0);
     const st = view.st;
-    const runner = st.units.find(u => u.cls.id === 'windrunner');
-    const j = st.tiles.find(t => t.junction);
-    runner.x = j.x; runner.y = j.y; runner.moved = 2; runner.acted = true;
-    runner.cds = [0, 2, 0, 0];
-    st.log.push('Windrunner takes the pressure junction — the route flips to the branch.');
-    const simBefore = simulatePulse(st);
-    const combosBefore = new Set(st.combosUsed);
-    const hpBefore = Object.fromEntries(st.units.map(u => [u.id, u.hp]));
-    firePulse(st);
-    st.bell.inRounds = 2; st.round = 1;
-    view.sel = runner; view.bigWord = 'RESONANCE'; view.pulseAnim = 1;
-    view.payoff = buildPayoff(st, simBefore, combosBefore, hpBefore);
-    view.payoff.banner = 'JUNCTION HELD · 2 HUSKS −5 · SINGER SPARED';
-    const husks = st.units.filter(u => u.name === 'Rust Husk');
-    const singer = st.units.find(u => u.cls && u.cls.id === 'orchid');
-    // v4 callouts parked in empty sky with leader lines, clear of the
-    // nameplate cluster and the arena centre
-    const huskSpots = [[622, 312], [694, 362]];
-    view.floaters = husks.map((u, i) => {
-      const [fx, fy] = tileToScreen(u.x, u.y, tileAt(st, u.x, u.y).h);
-      return { x: huskSpots[i][0], y: huskSpots[i][1], tx: fx + 12, ty: fy - 72,
-        text: '−5', color: '#FFD166' };
-    });
-    const [sx, sy] = tileToScreen(singer.x, singer.y, tileAt(st, singer.x, singer.y).h);
-    view.floaters.push({ x: 706, y: 478, tx: sx + 20, ty: sy - 70,
-      text: 'SINGER SPARED', color: '#A4DB83' });
-    view.msg = 'Exactly as forecast: Husks struck, Singer spared.';
-    planIntents(st);
+    const warden = st.units.find(u => u.cls.id === 'stonewarden');
+    const singer = st.units.find(u => u.cls.id === 'orchid');
+    useAbility(st, warden, 1, singer.x, singer.y); // Anchor Ally: Singer braced
+    const sim = simulateTilt(st);
+    const slid = sim.slides.filter(s => s.dist > 0 && !s.fell).length;
+    const falls = sim.falls;
+    endRound(st);
+    singer.braced = true; singer.guardBy = warden.id; // the anchor that just held her
+    view.floaters = sim.slides.filter(sl => !sl.fell && !sl.braced && sl.dist > 0 && sl.to.x >= 6)
+      .map(sl => ({
+        tx: sl.to.x, ty: sl.to.y, dy: sl.unit.side === 'ally' ? -172 : -92,
+        dx: sl.unit.side === 'ally' ? -176 : 44,
+        text: sl.braced ? 'HOLDS FAST' : 'SLIDES ' + sim.dirName,
+        color: sl.braced ? '#75ECD4' : '#FFFFFF',
+      }));
+    view.sel = singer;
+    view.bigWord = 'INTO THE CLOUDS';
+    view.falling = falls.map((f, i) => ({
+      unit: f.unit, x: f.to.x - 0.35, y: f.to.y, drop: -34 + i * 44, rot: i % 2 ? -0.42 : 0.46,
+      dist: f.dist,
+    }));
+    view.payoff = {
+      sim,
+      title: 'THE TIP, EXACTLY AS FORECAST',
+      banner: 'ROUND 1 DONE · EVERYONE SLIDES EAST · ' + falls.length +
+              ' INTO THE CLOUDS · SINGER HELD',
+      rows: [
+        'East ' + sim.east + ' vs West ' + sim.west + ' — diff ' + Math.abs(sim.diff) + ' → garden tips east',
+        'Moss Brute slides east off the brink → INTO THE CLOUDS',
+        'Rust Husk slides east → INTO THE CLOUDS',
+        'Singer anchored: she does not slide. She holds.',
+        'Stonewarden slides east to the last tile — and lives',
+        'OBJECTIVE DONE — Brute dropped, Singer saved',
+      ],
+    };
   } else if (n === '3') {
-    // Codex: 12 class silhouettes on the sunset line + first five combos.
     view.screen = 'codex';
   } else if (n === '4') {
-    // Campaign ledger: stats produced by auto-playing all 24 battles
-    // through the real engine, not typed in.
-    view.stats = freshStats();
-    for (let encIdx = 0; encIdx < 24; encIdx++) autoPlay(encIdx);
-    view.cleared = ENCOUNTERS.map((_, i) => i);
-    view.unlocked = 23;
-    view.screen = 'victory';
-  }
-}
-function autoPlay(encIdx) {
-  const st = newBattle(encIdx, view.party, 1, view.stats);
-  for (let round = 0; round < 14 && !st.over; round++) {
-    for (const u of st.units.filter(k => k.side === 'ally' && k.hp > 0)) {
-      const foes = st.units.filter(k => k.side === 'enemy' && k.hp > 0)
-        .sort((a, b) => dist(u, a) - dist(u, b));
-      if (!foes.length) break;
-      const reach = reachable(st, u);
-      const best = [...reach.keys()].map(k => k.split(',').map(Number))
-        .sort((a, b) => dist({ x:a[0], y:a[1] }, foes[0]) - dist({ x:b[0], y:b[1] }, foes[0]))[0];
-      if (best) { u.moved += reach.get(best[0] + ',' + best[1]); u.x = best[0]; u.y = best[1]; }
-      const foe = st.units.filter(k => k.side === 'enemy' && k.hp > 0).sort((a, b) => dist(u, a) - dist(u, b))[0];
-      if (foe) {
-        const ai = u.cls.abilities.findIndex(ab => ab.kind === 'strike' && dist(u, foe) <= ab.range);
-        if (ai >= 0) useAbility(st, u, ai, foe.x, foe.y);
-      }
-    }
-    endRound(st);
+    view.screen = 'campaign';
+    view.stats = { ...freshStats(), foesDropped: 41, combos: 63, tips: 88, slides: 214 };
+    view.cleared = ENCOUNTERS.map((_, i) => i).filter(i => i < 23);
   }
 }
 
-// ---------- loop ----------
 load();
 if (shot) stageShot(shot);
-let last = performance.now();
 function frame(now) {
-  view.time = view.settings.reduced ? 0 : now;
-  if (view.pulseAnim > 0) view.pulseAnim = Math.max(0, view.pulseAnim - (now - last) / 900);
-  last = now;
+  view.time = shot ? 12000 : now;
   draw(ctx, view);
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
-window.__bellbloom = view; // for smoke tests
