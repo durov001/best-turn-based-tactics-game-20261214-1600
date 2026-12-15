@@ -2,7 +2,7 @@
 [![rank](https://make.fun/badge/best-turn-based-tactics-game-20261214-1600/durov001/best-turn-based-tactics-game-20261214-1600/rank.svg)](https://make.fun/c/best-turn-based-tactics-game-20261214-1600)
 [![reward](https://make.fun/badge/best-turn-based-tactics-game-20261214-1600/durov001/best-turn-based-tactics-game-20261214-1600/reward.svg)](https://make.fun/c/best-turn-based-tactics-game-20261214-1600)
 
-# BELLBLOOM: every step changes where the bells will strike. Stand on a junction and the pulse takes the branch, through enemies or the healer. 24 battles, 12 classes, 48 abilities, 18 foes, 6 bosses
+# BELLBLOOM: every step changes where the bells will strike. Hold the junction, choose who the pulse hits. 24 battles, 12 classes, 48 abilities, 18 foes, 6 bosses
 
 **EVERY STEP CHANGES WHERE THE BELLS WILL STRIKE.** A turn-based tactics
 game in floating ceramic gardens. Ancient bells pulse at round end along
@@ -14,6 +14,13 @@ through two Rust Husks, if your Windrunner dares to stand in the channel
 and be grounded. The RESONANCE FORECAST panel shows the exact route,
 every predicted hit and the full chain of consequences before you commit
 — and the resolution is the same simulation, so the bell never lies.
+The first battle's objective is concrete — bend the pulse through both
+Rust Husks and spare the Singer — and the forecast chain runs all the
+way to OBJECTIVE DONE when the shown route completes it, with the
+modifier arithmetic spelled out under the giant numbers
+(BRANCH 5+5=10 · MAIN 5−2 ARMOUR=3 TO BRUTE). Leave the junction
+empty and a Rust Husk seizes it on the enemy turn to flip the route
+against you; its intent, dashed path and arrow are shown up front.
 
 ## How to play
 
