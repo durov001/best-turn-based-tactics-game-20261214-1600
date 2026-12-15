@@ -83,6 +83,7 @@ function snapshot() {
     units: st.units.map(u => ({ ...u, cls: u.cls ? u.cls.id : null, foe: undefined, foeName: u.foe ? u.foe.name : null })),
     tiles: st.tiles, bell: st.bell, round: st.round, log: st.log,
     resonance: st.resonance, combos: [...st.combosUsed], over: st.over,
+    objectiveDone: st.objectiveDone,
   }));
   if (undoStack.length > 40) undoStack.shift();
 }
@@ -97,6 +98,7 @@ function undo() {
   }
   st.tiles = s.tiles; st.bell = s.bell; st.round = s.round; st.log = s.log;
   st.resonance = s.resonance; st.combosUsed = new Set(s.combos); st.over = s.over;
+  st.objectiveDone = !!s.objectiveDone;
   view.ability = null; planIntents(st);
   view.msg = 'Undone. The forecast is yours to change again.';
   sfx.click();

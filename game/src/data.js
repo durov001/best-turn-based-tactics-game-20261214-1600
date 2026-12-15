@@ -224,7 +224,7 @@ export const DIFFICULTIES = [
 const ENC = (name, objective, rounds, bell, foes, boss) =>
   ({ name, objective, rounds, bell, foes, boss: boss ?? -1 });
 export const ENCOUNTERS = [
-  ENC('The First Dilemma','Route the bell through the Moss Brute — and spare the Singer',6,5,[3,0,0],-1),
+  ENC('The First Dilemma','Bend the pulse through both Husks — spare the Singer',6,5,[3,0,0],-1),
   ENC('Apricot Crossroads','Silence every husk before the third toll',7,5,[0,0,2,5],-1),
   ENC('The Warden\u2019s Junction','Take the junction from the Apricot Warden',8,6,[0,2,5],0),
   ENC('Blossom Ambush','Survive the ambush and clear the court',7,5,[5,5,2,0],-1),

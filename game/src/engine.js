@@ -62,7 +62,7 @@ export function newBattle(encIdx, partyIds, diffIdx, stats) {
     tiles: blankTiles(), units: [], log: [], phase: 'player',
     bell: { x: 0, y: 3, dir: 'E', strength: enc.bell, period: 2, inRounds: 1, flipped: {} },
     resonance: 0, combosUsed: new Set(), stats: stats || freshStats(),
-    objective: enc.objective, name: enc.name, over: null, lastPulse: null,
+    objective: enc.objective, objectiveDone: false, name: enc.name, over: null, lastPulse: null,
     forecastExact: true, allyHurtThisRound: false,
   };
   const rand = rng(encIdx * 37 + 11);
@@ -447,6 +447,22 @@ export function forcedMove(st, from, target, steps, kind) {
   return moved;
 }
 
+// Does this pulse complete the battle objective? Encounter 1's objective
+// is concrete and checkable from the simulation itself: bend the pulse
+// through BOTH Rust Husks while no gardener is struck. Any battle also
+// completes its objective when the pulse fells the last foe. The forecast
+// chain and firePulse() share this predicate, so OBJECTIVE DONE in the
+// panel is a promise the resolution keeps.
+export function objectiveMetByPulse(st, sim) {
+  const foesLeft = st.units.filter(u => u.side === 'enemy' && u.hp > 0);
+  const kills = sim.hits.filter(h => h.unit.side === 'enemy' && h.dmg >= h.unit.hp).length;
+  if (foesLeft.length > 0 && kills >= foesLeft.length) return true;
+  if (st.encIdx !== 0) return false;
+  const husksHit = sim.hits.filter(h => h.unit.name === 'Rust Husk' && h.dmg > 0).length;
+  const allyHit = sim.hits.some(h => h.unit.side === 'ally' && h.dmg > 0 && !h.guardHit);
+  return husksHit >= 2 && !allyHit;
+}
+
 // ---- firing the bell (resolution = the forecast, verbatim)
 export function firePulse(st, source) {
   const sim = simulatePulse(st);
@@ -485,6 +501,11 @@ export function firePulse(st, source) {
   if (enemyHits >= 3) fireCombo(st, 'Triple Toll');
   if (sim.end.includes('broken') && enemyHits > 0) fireCombo(st, 'Broken Promise');
   if (st.tiles.some(t => t.junction && unitAt(st, t.x, t.y))) { st.stats.routed++; }
+  if (!st.objectiveDone && objectiveMetByPulse(st, sim)) {
+    st.objectiveDone = true;
+    st.log.push('OBJECTIVE DONE: ' + st.objective + '.');
+    lines.push('OBJECTIVE DONE');
+  }
   st.lastPulse = { route: sim.route, lines, end: sim.end, round: st.round, source: source || 'the bell' };
   st.log.push('THE BELL RINGS (' + st.bell.strength + '): ' + (lines.join(', ') || 'no one on the route') + ' — ' + sim.end + '.');
   return lines.join(', ') || 'no one on the route';
@@ -492,15 +513,60 @@ export function firePulse(st, source) {
 
 // ---- enemy AI: channel-aware. Foes step off a doomed route, seize
 // junctions to flip the branch onto your healer, then strike.
+// The junction seizer: the nearest unrooted Rust Husk / Glass Wasp that
+// can actually reach an EMPTY pressure junction this enemy phase. It
+// really walks there in enemyPhase() unless the player prevents it —
+// by holding the junction, rooting, pushing or felling the seizer.
+export function seizePath(st, e) {
+  const j = st.tiles.find(t => t.junction);
+  if (!j || unitAt(st, j.x, j.y) || e.root > 0) return null;
+  const distTo = new Map([[key(e.x, e.y), 0]]), prev = new Map();
+  const q = [[0, e.x, e.y]];
+  while (q.length) {
+    q.sort((a, b) => a[0] - b[0]);
+    const [c, x, y] = q.shift(), t0 = tileAt(st, x, y);
+    if (x === j.x && y === j.y) {
+      const path = [[x, y]]; let k = key(x, y);
+      while (prev.has(k)) { const [px, py] = prev.get(k); path.unshift([px, py]); k = key(px, py); }
+      return path;
+    }
+    for (const d of Object.values(DIRS)) {
+      const nx = x + d[0], ny = y + d[1];
+      if (!inBoard(nx, ny)) continue;
+      const t = tileAt(st, nx, ny);
+      if (Math.abs(t.h - t0.h) > 1 || t.terrain === 'shelf') continue;
+      const occ = unitAt(st, nx, ny);
+      if (occ && occ.side !== e.side) continue;
+      if (occ && occ !== e && !(nx === j.x && ny === j.y)) continue;
+      const nc = c + moveCost(st, e, t);
+      if (nc > e.move || (distTo.has(key(nx, ny)) && distTo.get(key(nx, ny)) <= nc)) continue;
+      distTo.set(key(nx, ny), nc); prev.set(key(nx, ny), [x, y]); q.push([nc, nx, ny]);
+    }
+  }
+  return null;
+}
+export function junctionSeizer(st) {
+  const j = st.tiles.find(t => t.junction);
+  if (!j || unitAt(st, j.x, j.y)) return null;
+  let best = null, bestCost = 1e9;
+  for (const e of st.units.filter(u => u.side === 'enemy' && u.hp > 0 &&
+      (u.name === 'Rust Husk' || u.name === 'Glass Wasp'))) {
+    const path = seizePath(st, e);
+    if (path && path.length - 1 < bestCost) { best = e; bestCost = path.length - 1; }
+  }
+  return best;
+}
 export function planIntents(st) {
   const sim = simulatePulse(st);
   const onRoute = new Set(sim.route.map(p => key(p.x, p.y)));
+  const seizer = junctionSeizer(st);
   for (const e of st.units.filter(u => u.side === 'enemy' && u.hp > 0)) {
     const allies = st.units.filter(u => u.side === 'ally' && u.hp > 0)
       .sort((a, b) => dist(e, a) - dist(e, b));
     const target = allies[0];
     let action = 'Advance';
-    if (e.name === 'Chime Thief' && st.bell.inRounds <= 1) action = 'Delay your bell';
+    if (e === seizer) action = 'Seizes the junction';
+    else if (e.name === 'Chime Thief' && st.bell.inRounds <= 1) action = 'Delay your bell';
     else if (e.name === 'Mirror Wraith') action = 'Flip the junction';
     else if (e.name === 'Foundry Herald' && st.bell.inRounds > 1) action = 'Ring the bell early';
     else if (e.name === 'Kiln Golem') action = 'Push you onto the channel';
@@ -533,11 +599,12 @@ function enemyPhase(st) {
         .sort((a, b) => dist({ x:a[0], y:a[1] }, target) - dist({ x:b[0], y:b[1] }, target))[0];
       if (safe) { e.x = safe[0]; e.y = safe[1]; st.log.push(e.name + ' steps off the resonance route.'); }
     }
-    // glass wasps and husks seize an empty junction to flip the branch
+    // the designated seizer walks to the empty junction and flips the
+    // branch — exactly the intent shown, unless the player prevented it
     const j = st.tiles.find(t => t.junction);
-    if (j && !unitAt(st, j.x, j.y) && (e.name === 'Glass Wasp' || e.name === 'Rust Husk') && e.root === 0) {
-      const reach = reachable(st, { ...e, moved: 0 });
-      if (reach.has(key(j.x, j.y))) { e.x = j.x; e.y = j.y; st.log.push(e.name + ' seizes the pressure junction — the route flips!'); continue; }
+    if (j && e === junctionSeizer(st)) {
+      const path = seizePath(st, e);
+      if (path) { e.x = j.x; e.y = j.y; st.log.push(e.name + ' seizes the pressure junction — the route flips!'); continue; }
     }
     // advance toward target, then strike
     if (dist(e, target) > e.range && e.root === 0) {

@@ -5,7 +5,7 @@
 // log. Below the arena: event banner, counts strip, five ability cards.
 // Procedural canvas art only — no assets, no network.
 import { PALETTE as P, REGIONS, CLASSES, ENEMIES, BOSSES, ENCOUNTERS, COMBOS, COUNTS } from './data.js';
-import { W, H, tileAt, unitAt, simulatePulse, openingOptions, reachable, abilityRange } from './engine.js';
+import { W, H, tileAt, unitAt, simulatePulse, openingOptions, reachable, abilityRange, objectiveMetByPulse, seizePath } from './engine.js';
 
 export const TW = 92, TH = 46, OX = 370, OY = 178;
 const LIFT = 13;
@@ -1307,6 +1307,7 @@ export function drawBattle(ctx, view) {
     payoffRoute ? 8 : 6, false, view, !!payoffRoute || view.pulseAnim > 0);
   if (hoverSim && !view.payoff) drawRoute(ctx, st, hoverSim, P.select, 5, true, view, false);
   drawBell(ctx, st, view);
+  if (!view.payoff) drawSeizePath(ctx, st);
   const plates = layoutPlates(ctx, st, view);
   const units = st.units.filter(u => u.hp > 0).sort((a, b) => (a.x + a.y) - (b.x + b.y));
   for (const u of units) drawUnit(ctx, st, u, view, plates.get(u));
@@ -1317,6 +1318,7 @@ export function drawBattle(ctx, view) {
     drawBadges(ctx, st, badges, plates);
   }
   drawBalloon(ctx, view, sim, hoverSim);
+  if (!view.payoff) drawSeizeLabel(ctx, st, plates);
   if (view.floaters) for (const f of view.floaters) {
     const fs = f.text.length > 8 ? 23 : 27;
     ctx.font = `700 ${fs}px ${SANS}`;
@@ -1348,6 +1350,65 @@ export function drawBattle(ctx, view) {
     ctx.restore();
   }
   if (st.over) drawOverBanner(ctx, view);
+}
+// The seizer's real walk to the junction, drawn as a dashed red path
+// along the tiles it will cross, arrowhead on the junction itself.
+function seizeUnit(st) {
+  return st.units.find(u => u.side === 'enemy' && u.hp > 0 &&
+    u.intent && u.intent.action === 'Seizes the junction') || null;
+}
+function drawSeizePath(ctx, st) {
+  const e = seizeUnit(st); if (!e) return;
+  const path = seizePath(st, e); if (!path || path.length < 2) return;
+  const pts = path.map(([x, y]) => {
+    const [cx, cy] = tileToScreen(x, y, tileAt(st, x, y).h);
+    return [cx, cy - 4];
+  });
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  for (const [col, lw] of [['rgba(20,12,34,0.75)', 7.5], [P.intent, 4]]) {
+    ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.setLineDash([9, 6]);
+    ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
+    for (const [x, y] of pts.slice(1)) ctx.lineTo(x, y);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  const [ax, ay] = pts[pts.length - 1], [bx, by] = pts[pts.length - 2];
+  const ang = Math.atan2(ay - by, ax - bx);
+  ctx.fillStyle = P.intent;
+  ctx.beginPath();
+  ctx.moveTo(ax + Math.cos(ang) * 16, ay + Math.sin(ang) * 16);
+  ctx.lineTo(ax + Math.cos(ang + 2.5) * 15, ay + Math.sin(ang + 2.5) * 15);
+  ctx.lineTo(ax + Math.cos(ang - 2.5) * 15, ay + Math.sin(ang - 2.5) * 15);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = P.intent; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.ellipse(ax, ay + 4, 34, 13, 0, 0, 7); ctx.stroke();
+}
+function drawSeizeLabel(ctx, st, plates) {
+  const e = seizeUnit(st); if (!e) return;
+  const t = tileAt(st, e.x, e.y);
+  const [cx, cy] = tileToScreen(e.x, e.y, t.h);
+  const label = '\u2190 SEIZES THE JUNCTION';
+  ctx.font = `700 14px ${SANS}`;
+  const w = ctx.measureText(label).width + 30, h = 32;
+  const item = { x: cx + 58, y: 118, w, h, cx, cy };
+  const fixed = [...(plates ? [...plates.values()] : [])];
+  for (const u of st.units.filter(k => k.hp > 0)) {
+    const [hx, hy] = tileToScreen(u.x, u.y, tileAt(st, u.x, u.y).h);
+    fixed.push({ x: hx - 19, y: hy - 118, w: 38, h: 46 });
+  }
+  const [r] = resolveRects([item], fixed, () => ({ x0: 6, x1: 826, y0: 114, y1: 320 }));
+  // leader line from the pill to the seizer's own nameplate, so it is
+  // unambiguous WHICH husk will walk (fallback: its head)
+  const plate = plates && plates.get(e);
+  const tx = plate ? plate.x + plate.w : cx, ty = plate ? plate.y + 15 : cy - 112;
+  ctx.strokeStyle = P.intent; ctx.lineWidth = 2.4; ctx.setLineDash([6, 5]);
+  ctx.beginPath(); ctx.moveTo(r.x, r.y + r.h / 2); ctx.lineTo(tx, ty); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = P.intent; ctx.beginPath(); ctx.arc(tx, ty, 4, 0, 7); ctx.fill();
+  ctx.fillStyle = 'rgba(94,18,32,0.96)';
+  rr(ctx, r.x, r.y, r.w, r.h, 9); ctx.fill();
+  ctx.strokeStyle = P.intent; ctx.lineWidth = 2.6; ctx.stroke();
+  txt(ctx, label, r.x + r.w / 2, r.y + 22, `700 14px ${SANS}`, P.ivory, 'center');
 }
 function drawBalloon(ctx, view, sim, hoverSim) {
   const st = view.st;
@@ -1447,7 +1508,7 @@ function drawHeader(ctx, view) {
   const st = view.st;
   panel(ctx, 8, 8, 338, 66);
   txt(ctx, REGIONS[st.region].name.toUpperCase() + ' · BATTLE ' + (st.encIdx + 1) + ' OF 24', 20, 30, `700 13px ${SANS}`, P.apricot);
-  wrap(ctx, st.objective, 20, 53, 318, 17, `700 14px ${SANS}`, P.ivory, 2);
+  wrap(ctx, 'OBJECTIVE: ' + st.objective, 20, 53, 318, 17, `700 14px ${SANS}`, P.ivory, 2);
   panel(ctx, 354, 8, 478, 66);
   txt(ctx, 'ROUND ' + st.round + '/' + st.roundLimit, 368, 52, `700 25px ${SANS}`, P.sunlight);
   const order = [...st.units.filter(u => u.hp > 0)]
@@ -1506,21 +1567,21 @@ function drawSidePanel(ctx, view, sim) {
   const dilemma = st.encIdx === 0 && st.round === 1 && !st.over && !view.payoff;
   if (dilemma) {
     y += 8;
-    panel(ctx, x, y, w, 154, PANEL, 'rgba(117,236,212,0.55)');
-    txt(ctx, 'THE OPENING DILEMMA — CHOOSE', x + 16, y + 28, `700 15px ${SANS}`, P.select);
-    let ry = y + 40;
+    panel(ctx, x, y, w, 148, PANEL, 'rgba(117,236,212,0.55)');
+    txt(ctx, 'THE OPENING DILEMMA — CHOOSE', x + 16, y + 24, `700 15px ${SANS}`, P.select);
+    let ry = y + 32;
     for (const opt of openingOptions(st)) {
       const active = (opt.key === 'B' && !!view.hoverSim) || (opt.key === 'A' && !view.hoverSim);
       ctx.fillStyle = active ? 'rgba(117,236,212,0.20)' : 'rgba(117,236,212,0.06)';
-      rr(ctx, x + 10, ry, w - 20, 34, 7); ctx.fill();
+      rr(ctx, x + 10, ry, w - 20, 32, 7); ctx.fill();
       ctx.strokeStyle = active ? P.select : 'rgba(117,236,212,0.4)'; ctx.lineWidth = active ? 2.4 : 1.2; ctx.stroke();
-      txt(ctx, opt.key, x + 24, ry + 26, `700 24px ${SANS}`, P.select);
-      txt(ctx, opt.label, x + 58, ry + 16, `700 15.5px ${SANS}`, P.ivory);
+      txt(ctx, opt.key, x + 24, ry + 24, `700 24px ${SANS}`, P.select);
+      txt(ctx, opt.label, x + 58, ry + 15, `700 15.5px ${SANS}`, P.ivory);
       const short = tinyHits(opt.sim);
-      txt(ctx, short, x + 58, ry + 31, fitFont(ctx, short, w - 78, 14.5), '#E4D8F2');
-      ry += 39;
+      txt(ctx, short, x + 58, ry + 29, fitFont(ctx, short, w - 78, 14.5), '#E4D8F2');
+      ry += 35;
     }
-    y += 154;
+    y += 148;
   } else if (!view.payoff) {
     y += 6;
     const boss = st.units.find(u => u.boss && u.hp > 0);
@@ -1555,76 +1616,94 @@ function drawSidePanel(ctx, view, sim) {
     else if (it.action.includes('Push')) num = 'push 1';
     else if (it.action === 'Advance') num = '→';
     txt(ctx, shortName(e.name), x + 16, iy + step - 9, `700 14px ${SANS}`, '#FF9D94');
+    if (it.action === 'Seizes the junction') {
+      const vt = 'SEIZES THE JUNCTION → ROUTE FLIPS';
+      txt(ctx, vt, x + 118, iy + step - 9, fitFont(ctx, vt, w - 176, 14), '#FFC9C2');
+      txt(ctx, '⇄', x + w - 16, iy + step - 9, `700 18px ${SANS}`, P.intent, 'right');
+      iy += step; continue;
+    }
     const vt = verb + ' → ' + tinyName(target);
     txt(ctx, vt, x + 164, iy + step - 9, fitFont(ctx, vt, w - 224, 14.5), P.ivory);
     txt(ctx, num, x + w - 16, iy + step - 9, `700 18px ${SANS}`, P.intent, 'right');
     iy += step;
   }
 }
-function forecastModifiers(st, sim) {
-  const mods = [];
-  for (const h of sim.hits) {
-    const u = h.unit;
-    if (h.guardHit) mods.push([u.name + ' guarded — halved to ' + h.guardHit.unit.name, '−' + Math.ceil(st.bell.strength / 2), P.heal]);
-    else if (h.dmg === 0) mods.push([u.name + ' grounded on the junction', '−' + st.bell.strength, P.heal]);
-    else if (u.armor > 0) mods.push([u.name + ' armour ' + u.armor, '−' + u.armor, u.side === 'enemy' ? P.intent : P.heal]);
-    if (u.mark > 0 && h.dmg > 0) mods.push([u.name + ' marked', '+2', P.heal]);
-    if (h.note && h.note.includes('glass')) mods.push(['Glass cracks under ' + u.name, '+2', P.heal]);
-  }
-  if (!mods.length) mods.push(['No armour · forecast = resolution, no dice', '100%', P.heal]);
-  return mods.slice(0, 3);
+// One big arithmetic line under the giant numbers, computed from the
+// same simulatePulse() the bell resolves with: the shown route first,
+// then the road not taken. E.g. "BRANCH 5+5=10 · MAIN 5-2 ARMOUR=3
+// TO BRUTE" — why the 10 is 10, and what armour does on the main route.
+function forecastArithmetic(st, view, proposed) {
+  const ally = (view.sel && view.sel.side === 'ally') ? view.sel
+    : st.units.find(u => u.side === 'ally' && u.hp > 0);
+  const main = simulatePulse(st, { junctionUnit: 'none' });
+  const branch = simulatePulse(st, { junctionUnit: ally ? ally.id : 'x' });
+  const describe = (label, sim) => {
+    const foeHits = sim.hits.filter(h => h.unit.side === 'enemy' && h.dmg > 0);
+    const armoured = foeHits.find(h => h.unit.armor > 0 &&
+      h.dmg === st.bell.strength - h.unit.armor && !h.note);
+    if (armoured) return label + ' ' + st.bell.strength + '\u2212' + armoured.unit.armor +
+      ' ARMOUR=' + armoured.dmg + ' TO ' + plateName(armoured.unit.name);
+    if (!foeHits.length) return label + ' 0 TO FOES';
+    const dmgs = foeHits.map(h => h.dmg);
+    return label + ' ' + dmgs.join('+') + (dmgs.length > 1 ? '=' + dmgs.reduce((a, b) => a + b, 0) : ' TO FOES');
+  };
+  const j = st.tiles.find(t => t.junction);
+  const shownBranch = proposed || !!(j && unitAt(st, j.x, j.y));
+  return shownBranch
+    ? describe('BRANCH', branch) + ' \u00b7 ' + describe('MAIN', main)
+    : describe('MAIN', main) + ' \u00b7 ' + describe('BRANCH', branch);
 }
 function drawForecastPanel(ctx, view, sim, x, y, w) {
   const st = view.st;
   const shown = view.hoverSim || sim;
   const tot = simTotals(shown);
-  const [mlabel, mnum, mcol] = forecastModifiers(st, shown)[0];
-  const hasMod = !mlabel.startsWith('No armour');
-  const h = hasMod ? 210 : 182;
+  const h = 190;
   panel(ctx, x, y, w, h, 'rgba(38,26,16,0.95)', P.resonance);
   const head = view.hoverSim
-    ? 'FORECAST · IF ' + shortName(view.sel.name) + ' HOLDS THE JUNCTION'
-    : 'FORECAST · BELL ' + st.bell.strength + (st.bell.inRounds <= 1 ? ' RINGS AT ROUND END' : ' RINGS IN ' + st.bell.inRounds);
-  txt(ctx, head, x + 18, y + 28, fitFont(ctx, head, w - 36, 15), P.resonance);
-  txt(ctx, '' + tot.enemy, x + 18, y + 90, `700 62px ${SANS}`, P.heal);
-  txt(ctx, 'DMG TO FOES', x + 18, y + 110, `700 12.5px ${SANS}`, MUTED);
-  txt(ctx, '' + tot.ally, x + 164, y + 90, `700 62px ${SANS}`, tot.ally ? P.intent : P.heal);
-  txt(ctx, 'DMG TO US', x + 164, y + 110, `700 12.5px ${SANS}`, MUTED);
+    ? 'FORECAST \u00b7 IF ' + shortName(view.sel.name) + ' HOLDS THE JUNCTION'
+    : 'FORECAST \u00b7 BELL ' + st.bell.strength + (st.bell.inRounds <= 1 ? ' RINGS AT ROUND END' : ' RINGS IN ' + st.bell.inRounds);
+  txt(ctx, head, x + 18, y + 26, fitFont(ctx, head, w - 36, 15), P.resonance);
+  txt(ctx, '' + tot.enemy, x + 18, y + 84, `700 62px ${SANS}`, P.heal);
+  txt(ctx, 'DMG TO FOES', x + 18, y + 103, `700 12.5px ${SANS}`, MUTED);
+  txt(ctx, '' + tot.ally, x + 164, y + 84, `700 62px ${SANS}`, tot.ally ? P.intent : P.heal);
+  txt(ctx, 'DMG TO US', x + 164, y + 103, `700 12.5px ${SANS}`, MUTED);
   if (tot.kills) {
-    txt(ctx, '' + tot.kills, x + w - 18, y + 90, `700 62px ${SANS}`, P.sunlight, 'right');
-    txt(ctx, tot.kills > 1 ? 'FOES FALL' : 'FOE FALLS', x + w - 18, y + 110, `700 12.5px ${SANS}`, MUTED, 'right');
+    txt(ctx, '' + tot.kills, x + w - 18, y + 84, `700 62px ${SANS}`, P.sunlight, 'right');
+    txt(ctx, tot.kills > 1 ? 'FOES FALL' : 'FOE FALLS', x + w - 18, y + 103, `700 12.5px ${SANS}`, MUTED, 'right');
   } else {
-    txt(ctx, '100%', x + w - 18, y + 86, `700 44px ${SANS}`, P.ivory, 'right');
-    txt(ctx, 'CERTAIN · NO DICE', x + w - 18, y + 110, `700 12.5px ${SANS}`, MUTED, 'right');
+    txt(ctx, '100%', x + w - 18, y + 80, `700 44px ${SANS}`, P.ivory, 'right');
+    txt(ctx, 'CERTAIN \u00b7 NO DICE', x + w - 18, y + 103, `700 12.5px ${SANS}`, MUTED, 'right');
   }
-  let cy = y + 120;
-  if (hasMod) {
-    txt(ctx, mlabel, x + 18, cy + 14, fitFont(ctx, mlabel, w - 90, 14.5), '#EDE4F8');
-    txt(ctx, mnum, x + w - 18, cy + 14, `700 16px ${SANS}`, mcol, 'right');
-    cy += 28;
-  }
+  // modifier arithmetic: one line, set large — never small stacked text
+  const arith = forecastArithmetic(st, view, !!view.hoverSim);
+  txt(ctx, arith, x + 18, y + 128, fitFont(ctx, arith, w - 36, 16.5), P.ivory);
   const combo = view.hoverSim && tot.enemy > 0 && tot.ally === 0
-    ? 'COMBO: JUNCTION MERCY + DOUBLE TOLL → +2 ◆'
+    ? 'COMBO: JUNCTION MERCY + DOUBLE TOLL \u2192 +2 \u25c6'
     : tot.ally > 0
       ? 'COMBO AT RISK: OUR GARDENER IS ON THE ROUTE'
-      : 'COMBO: PUSH A FOE INTO THE NOTE → +1 ◆';
-  ctx.fillStyle = 'rgba(255,209,102,0.16)'; rr(ctx, x + 14, cy, w - 28, 30, 7); ctx.fill();
+      : 'COMBO: PUSH A FOE INTO THE NOTE \u2192 +1 \u25c6';
+  ctx.fillStyle = 'rgba(255,209,102,0.16)'; rr(ctx, x + 14, y + 136, w - 28, 29, 7); ctx.fill();
   ctx.strokeStyle = 'rgba(255,209,102,0.75)'; ctx.lineWidth = 1.5; ctx.stroke();
-  txt(ctx, combo, x + 26, cy + 21, fitFont(ctx, combo, w - 52, 15), P.sunlight);
+  txt(ctx, combo, x + 26, y + 156, fitFont(ctx, combo, w - 52, 15), P.sunlight);
   const chain = 'CHAIN: ' + buildChain(st, shown, !!view.hoverSim);
-  txt(ctx, chain, x + 18, y + h - 12, fitFont(ctx, chain, w - 36, 14), P.sunlight);
+  txt(ctx, chain, x + 18, y + h - 11, fitFont(ctx, chain, w - 36, 17), P.sunlight);
   return y + h;
 }
 function buildChain(st, sim, proposed) {
   const j = st.tiles.find(t => t.junction);
   const occ = j && unitAt(st, j.x, j.y);
   const head = proposed ? 'BRANCH'
-    : occ ? shortName(occ.name) + ' HOLDS IT → BRANCH' : 'MAIN ROUTE';
+    : occ ? shortName(occ.name) + ' HOLDS IT \u2192 BRANCH' : 'MAIN ROUTE';
+  // the chain closes the story: when this pulse completes the concrete
+  // objective (shared predicate with the resolution), say so
+  if (objectiveMetByPulse(st, sim))
+    // short enough to set large: the route name already sits in the
+    // arithmetic line directly above the chain
+    return tinyHits(sim).toUpperCase() + ' \u2192 OBJECTIVE DONE';
   const foesLeft = st.units.filter(u => u.side === 'enemy' && u.hp > 0).length;
   const kills = sim.hits.filter(h => h.unit.side === 'enemy' && h.unit.hp - h.dmg <= 0).length;
-  const tail = kills >= foesLeft && foesLeft > 0 ? 'OBJECTIVE DONE'
-    : (foesLeft - kills) + ' FOES REMAIN';
-  return head + ' → ' + tinyHits(sim).toUpperCase() + ' → ' + tail;
+  const tail = (foesLeft - kills) + ' FOES REMAIN';
+  return head + ' \u2192 ' + tinyHits(sim).toUpperCase() + ' \u2192 ' + tail;
 }
 function drawPayoffPanel(ctx, view, x, y, w) {
   const pf = view.payoff;
